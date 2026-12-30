@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react"
 import { supabase } from "@/lib/supabase"
 import { traerTodos } from "@/lib/consultas"
+import { conSaldos } from "@/lib/cuentas"
 import { ejecutarOperacion, nuevaOperacionId, resolverCajaDestino, TIPOS_TARJETA } from "@/lib/operaciones"
 import {
   Building2, Users, Plus, FileText, ArrowDownRight, ArrowUpRight,
@@ -246,8 +247,13 @@ export function CuentasCorrientesView() {
     setIsLedgerProvOpen(true)
     setMovimientosLedger([]) 
     try {
-      const { data } = await supabase.from('movimientos_proveedores').select('*').eq('proveedor_id', prov.id).order('fecha', { ascending: false })
-      setMovimientosLedger(data || [])
+      // La deuda se vuelve a leer junto con los movimientos: desde ella se calcula cuánto se debía y cuánto quedó
+      const [movs, { data: provActual }] = await Promise.all([
+        traerTodos(() => supabase.from('movimientos_proveedores').select('*').eq('proveedor_id', prov.id).order('fecha', { ascending: false }).order('id')),
+        supabase.from('proveedores').select('saldo').eq('id', prov.id).single()
+      ])
+      if (provActual) setProvSeleccionado({ ...prov, saldo: provActual.saldo })
+      setMovimientosLedger(movs)
     } catch (error) { console.error("Error", error) }
   }
 
@@ -377,7 +383,8 @@ export function CuentasCorrientesView() {
       (c.documento && c.documento.includes(busquedaCliente))
     )
   )
-  const ledgerProvFiltrado = movimientosLedger.filter(mov => {
+  // Primero se calculan los saldos con todos los movimientos y después se aplica la búsqueda
+  const ledgerProvFiltrado = conSaldos(movimientosLedger, Number(provSeleccionado?.saldo || 0), ['factura_compra']).filter(mov => {
     if (!busquedaLedgerProv) return true;
     const b = busquedaLedgerProv.toLowerCase();
     const fecha = new Date(mov.fecha).toLocaleDateString('es-AR');
@@ -386,6 +393,9 @@ export function CuentasCorrientesView() {
     const ref = (mov.comprobante || '').toLowerCase();
     return fecha.includes(b) || monto.includes(b) || detalle.includes(b) || ref.includes(b);
   });
+
+  const formatoPlata = (n: number) => `$${n.toLocaleString('es-AR', { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`
+  const formatoDeuda = (n: number) => `${formatoPlata(Math.abs(n))}${n < 0 ? ' a favor' : ''}`
 
   const totalDeudaProveedores = getTotalDeudaProveedores();
   const totalProveedoresNegativo = totalDeudaProveedores < 0;
@@ -859,7 +869,7 @@ export function CuentasCorrientesView() {
 
       {/* --- MODAL ANCHO: HISTORIAL PROVEEDOR --- */}
       <Dialog open={isLedgerProvOpen} onOpenChange={setIsLedgerProvOpen}>
-        <DialogContent className="max-md:!max-w-[calc(100vw-1rem)] !max-w-[90vw] max-md:w-[calc(100vw-1rem)] w-[90vw] border-border bg-card h-[85vh] flex flex-col p-0">
+        <DialogContent className="max-lg:!max-w-[calc(100vw-1rem)] !max-w-[90vw] max-lg:w-[calc(100vw-1rem)] w-[90vw] border-border bg-card h-[85vh] flex flex-col p-0">
           <DialogHeader className="shrink-0 p-4 sm:p-6 border-b border-border">
             <DialogTitle className="text-lg sm:text-xl flex flex-wrap items-center justify-between gap-2 pr-10 text-left">
               <span className="flex items-center gap-2">
@@ -873,7 +883,7 @@ export function CuentasCorrientesView() {
             </DialogTitle>
           </DialogHeader>
           
-          <div className="flex-1 flex flex-col min-h-0 p-3 sm:p-6">
+          <div className="flex-1 flex flex-col min-h-0 p-3 lg:p-6">
             <div className="relative mb-4 shrink-0">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input 
@@ -891,13 +901,15 @@ export function CuentasCorrientesView() {
                     <TableHead>Fecha</TableHead>
                     <TableHead>Movimiento</TableHead>
                     <TableHead>Detalle / Ref</TableHead>
-                    <TableHead className="text-right">Monto</TableHead>
+                    <TableHead className="text-right">Se debía</TableHead>
+                    <TableHead className="text-right">Compra / Abono</TableHead>
+                    <TableHead className="text-right">Quedó</TableHead>
                     <TableHead className="w-[50px]"></TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {ledgerProvFiltrado.length === 0 ? (
-                    <TableRow><TableCell colSpan={5} className="text-center py-12 text-muted-foreground">
+                    <TableRow><TableCell colSpan={7} className="text-center py-12 text-muted-foreground">
                       {busquedaLedgerProv ? "No se encontraron movimientos con esa búsqueda." : "No hay movimientos registrados en la cuenta de este proveedor."}
                     </TableCell></TableRow>
                   ) : (
@@ -921,9 +933,9 @@ export function CuentasCorrientesView() {
                             </Badge>
                           )}
                         </TableCell>
-                        <TableCell>
+                        <TableCell className="celda-completa whitespace-normal">
                           <p className="font-medium text-sm">{mov.detalle || 'Sin detalle especificado'}</p>
-                          <div className="flex gap-2 items-center mt-1">
+                          <div className="flex flex-wrap gap-x-2 gap-y-1 items-center mt-1">
                             {mov.comprobante && <span className="text-xs text-muted-foreground">Doc: <span className="font-mono">{mov.comprobante}</span></span>}
                             {mov.caja_origen_id && (
                               <Badge variant="secondary" className="text-[9px] px-1 py-0 uppercase">
@@ -932,8 +944,14 @@ export function CuentasCorrientesView() {
                             )}
                           </div>
                         </TableCell>
-                        <TableCell data-label="Monto" className={`text-right font-mono font-bold text-lg ${mov.tipo === 'factura_compra' ? 'text-rose-600' : 'text-emerald-600'}`}>
-                          {mov.tipo === 'factura_compra' ? '+' : '-'}${Number(mov.monto).toLocaleString()}
+                        <TableCell data-label="Se debía" className="text-right font-mono md:max-lg:text-xs whitespace-nowrap text-muted-foreground">
+                          {formatoDeuda(mov.debia)}
+                        </TableCell>
+                        <TableCell data-label={mov.tipo === 'factura_compra' ? 'Compra' : mov.tipo === 'nota_credito' ? 'Nota de crédito' : 'Se abonó'} className={`text-right font-mono font-bold text-base md:text-sm lg:text-lg whitespace-nowrap ${mov.tipo === 'factura_compra' ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          {mov.tipo === 'factura_compra' ? '+' : '-'}{formatoPlata(Number(mov.monto))}
+                        </TableCell>
+                        <TableCell data-label="Quedó" className="text-right font-mono font-bold md:max-lg:text-xs whitespace-nowrap">
+                          {formatoDeuda(mov.quedo)}
                         </TableCell>
                         <TableCell>
                            <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-red-600 hover:bg-red-50" onClick={() => setConfirmDelete({isOpen: true, mov, entidad: 'proveedor'})}>
